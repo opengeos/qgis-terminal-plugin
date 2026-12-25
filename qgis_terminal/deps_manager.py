@@ -19,7 +19,7 @@ import shutil
 import subprocess  # nosec B404
 import sys
 import time
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, Iterator, List, Optional, Tuple
 
 from qgis.PyQt.QtCore import QThread, pyqtSignal
 
@@ -232,10 +232,13 @@ def _find_python_executable() -> str:
     On QGIS Windows, ``sys.executable`` may point to ``qgis-bin.exe`` rather
     than a Python interpreter, which would launch another QGIS instance when
     used in subprocess calls. This function searches for the actual Python
-    executable using multiple strategies.
+    executable using multiple strategies, and skips one that cannot start.
 
     Returns:
-        Path to a Python executable, or ``sys.executable`` as fallback.
+        Path to a Python executable.
+
+    Raises:
+        RuntimeError: If no usable Python executable is found.
     """
     if platform.system() != "Windows":
         if _is_macos_qgis_app_bundle_python(sys.executable):
@@ -253,9 +256,55 @@ def _find_python_executable() -> str:
             f"sys.executable is not a Python interpreter: {sys.executable}"
         )
 
+    for candidate in _windows_python_candidates():
+        if _python_can_start(candidate):
+            return candidate
+
+    raise RuntimeError(
+        f"Could not find a Python interpreter for venv creation; "
+        f"sys.executable is {sys.executable}"
+    )
+
+
+def _python_can_start(python_exe: str) -> bool:
+    """Return True if an interpreter can create the plugin's environment.
+
+    OSGeo4W's ``bin\\python3.exe`` only starts with the PYTHONHOME that the
+    launcher sets, and ``_get_clean_env()`` removes it. QGIS imports the
+    installed packages, so the version has to match too.
+
+    Args:
+        python_exe: Path to the interpreter.
+
+    Returns:
+        True if the interpreter starts and has QGIS's Python version.
+    """
+    check = (
+        "import sys, venv; sys.exit(sys.argv[1] != 'py%d.%d' % sys.version_info[:2])"
+    )
+    try:
+        # python_exe is a path found by this plugin; argv is static, shell=False.
+        result = subprocess.run(  # nosec B603
+            [python_exe, "-c", check, PYTHON_VERSION],
+            capture_output=True,
+            timeout=30,
+            env=_get_clean_env(),
+            **_get_subprocess_kwargs(),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0
+
+
+def _windows_python_candidates() -> Iterator[str]:
+    """Yield the Python executables to try on Windows, best first.
+
+    Yields:
+        Paths to existing Python executables.
+    """
     # Strategy 1: Check if sys.executable is already Python
     if _is_python_executable_name(sys.executable):
-        return sys.executable
+        yield sys.executable
 
     # Strategy 2: Use sys._base_prefix to find the Python installation.
     # On QGIS Windows, sys._base_prefix typically points to
@@ -263,14 +312,14 @@ def _find_python_executable() -> str:
     base_prefix = getattr(sys, "_base_prefix", None) or sys.prefix
     python_in_prefix = os.path.join(base_prefix, "python.exe")
     if os.path.isfile(python_in_prefix):
-        return python_in_prefix
+        yield python_in_prefix
 
     # Strategy 3: Look for python.exe next to sys.executable
     exe_dir = os.path.dirname(sys.executable)
     for name in ("python.exe", "python3.exe"):
         candidate = os.path.join(exe_dir, name)
         if os.path.isfile(candidate):
-            return candidate
+            yield candidate
 
     # Strategy 4: Walk up from sys.executable to find apps/Python3x/python.exe
     # Typical QGIS layout: .../QGIS 3.x/bin/qgis-bin.exe
@@ -278,8 +327,7 @@ def _find_python_executable() -> str:
     parent = os.path.dirname(exe_dir)
     apps_dir = os.path.join(parent, "apps")
     if os.path.isdir(apps_dir):
-        best_candidate = None
-        best_version_num = -1
+        found = []
         for entry in os.listdir(apps_dir):
             lower_entry = entry.lower()
             if not lower_entry.startswith("python"):
@@ -293,22 +341,16 @@ def _find_python_executable() -> str:
             except ValueError:
                 continue
             candidate = os.path.join(apps_dir, entry, "python.exe")
-            if os.path.isfile(candidate) and version_num > best_version_num:
-                best_version_num = version_num
-                best_candidate = candidate
-        if best_candidate:
-            return best_candidate
+            if os.path.isfile(candidate):
+                found.append((version_num, candidate))
+        for _, candidate in sorted(found, reverse=True):
+            yield candidate
 
     # Strategy 5: Use shutil.which as last resort
     for name in ("python3", "python"):
         which_python = shutil.which(name)
         if which_python and _is_python_executable_name(which_python):
-            return which_python
-
-    raise RuntimeError(
-        f"Could not find a Python interpreter for venv creation; "
-        f"sys.executable is {sys.executable}"
-    )
+            yield which_python
 
 
 def _create_venv_with_env_builder(venv_dir: str) -> bool:
@@ -470,8 +512,8 @@ def create_venv(venv_dir: str) -> str:
         python_lookup_error = str(exc)
 
     # Strategy 0: Use uv venv when available (fastest, no pip needed). On
-    # official macOS QGIS app bundles, require uv-managed Python instead of
-    # reusing QGIS's app-bundle Python wrapper for venv creation.
+    # official macOS QGIS app bundles, or when no Python can start by itself,
+    # use uv-managed Python.
     uv_error = ""
     if uv_exists():
         uv_path = get_uv_path()
@@ -486,7 +528,8 @@ def create_venv(venv_dir: str) -> str:
             cmd,
             capture_output=True,
             text=True,
-            timeout=120,
+            # A managed Python may have to be downloaded first.
+            timeout=120 if python_exe else 600,
             env=env,
             **kwargs,
         )
