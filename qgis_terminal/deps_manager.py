@@ -267,21 +267,25 @@ def _find_python_executable() -> str:
 
 
 def _python_can_start(python_exe: str) -> bool:
-    """Return True if an interpreter starts in the environment used for installs.
+    """Return True if an interpreter can create the plugin's environment.
 
     OSGeo4W's ``bin\\python3.exe`` only starts with the PYTHONHOME that the
-    launcher sets, and ``_get_clean_env()`` removes it.
+    launcher sets, and ``_get_clean_env()`` removes it. QGIS imports the
+    installed packages, so the version has to match too.
 
     Args:
         python_exe: Path to the interpreter.
 
     Returns:
-        True if the interpreter can run Python code.
+        True if the interpreter starts and has QGIS's Python version.
     """
+    check = (
+        "import sys, venv; sys.exit(sys.argv[1] != 'py%d.%d' % sys.version_info[:2])"
+    )
     try:
         # python_exe is a path found by this plugin; argv is static, shell=False.
         result = subprocess.run(  # nosec B603
-            [python_exe, "-c", "import venv"],
+            [python_exe, "-c", check, PYTHON_VERSION],
             capture_output=True,
             timeout=30,
             env=_get_clean_env(),
@@ -323,8 +327,7 @@ def _windows_python_candidates() -> Iterator[str]:
     parent = os.path.dirname(exe_dir)
     apps_dir = os.path.join(parent, "apps")
     if os.path.isdir(apps_dir):
-        best_candidate = None
-        best_version_num = -1
+        found = []
         for entry in os.listdir(apps_dir):
             lower_entry = entry.lower()
             if not lower_entry.startswith("python"):
@@ -338,11 +341,10 @@ def _windows_python_candidates() -> Iterator[str]:
             except ValueError:
                 continue
             candidate = os.path.join(apps_dir, entry, "python.exe")
-            if os.path.isfile(candidate) and version_num > best_version_num:
-                best_version_num = version_num
-                best_candidate = candidate
-        if best_candidate:
-            yield best_candidate
+            if os.path.isfile(candidate):
+                found.append((version_num, candidate))
+        for _, candidate in sorted(found, reverse=True):
+            yield candidate
 
     # Strategy 5: Use shutil.which as last resort
     for name in ("python3", "python"):

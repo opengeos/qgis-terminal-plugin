@@ -45,6 +45,23 @@ def test_osgeo4w_launcher_is_skipped(osgeo4w):
     assert deps_manager._find_python_executable() == str(real)
 
 
+def test_older_python_is_tried_when_the_newest_does_not_start(osgeo4w):
+    _script(osgeo4w / "apps" / "Python313" / "python.exe", "exit 1")
+    real = _script(
+        osgeo4w / "apps" / "Python312" / "python.exe",
+        f'exec "{os.path.realpath(sys._base_executable)}" "$@"',
+    )
+
+    assert deps_manager._find_python_executable() == str(real)
+
+
+def test_python_of_another_version_is_skipped(monkeypatch):
+    assert deps_manager._python_can_start(sys.executable)
+
+    monkeypatch.setattr(deps_manager, "PYTHON_VERSION", "py2.7")
+    assert not deps_manager._python_can_start(sys.executable)
+
+
 def test_uv_python_is_used_when_no_python_starts(osgeo4w, monkeypatch):
     from qgis_terminal import uv_manager
 
